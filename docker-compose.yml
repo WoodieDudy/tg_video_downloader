@@ -33,6 +33,7 @@ services:
       POT_PROVIDER_URL: http://bgutil-pot-provider:4416
       CHROME_PROFILE_DIR: /data/chrome-profile
       COOKIES_FILE: /data/cookies/youtube.txt
+      INSTAGRAM_COOKIES_FILE: /data/cookies/instagram.txt
       DOWNLOADS_DIR: /data/downloads
       USERS_FILE: /data/state/users.json
       CACHE_FILE: /data/state/media_cache.json

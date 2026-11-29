@@ -23,6 +23,14 @@ RELEVANT_DOMAIN_SUFFIXES = (
     "gstatic.com",
 )
 
+# Domains relevant to Instagram session cookies
+INSTAGRAM_DOMAIN_SUFFIXES = (
+    "instagram.com",
+    "cdninstagram.com",
+    "fbcdn.net",
+    "facebook.com",
+)
+
 # Auth cookies present when signed into Google / YouTube
 AUTH_COOKIE_NAMES = {
     "SAPISID",
@@ -48,17 +56,31 @@ class SessionStatus:
     last_refresh_at: datetime | None
     last_error: str | None = None
     cookies_file_exists: bool = False
+    instagram_authenticated: bool = False
+    instagram_cookies: int = 0
 
 
-def is_relevant_domain(domain: str) -> bool:
+def _matches_domain_suffixes(domain: str, suffixes: tuple[str, ...]) -> bool:
     normalized = domain.lstrip(".").lower()
     return any(
         normalized == suffix or normalized.endswith(f".{suffix}")
-        for suffix in RELEVANT_DOMAIN_SUFFIXES
+        for suffix in suffixes
     )
 
 
-def format_netscape_cookies(cookies: Iterable[dict[str, Any]]) -> str:
+def is_relevant_domain(domain: str) -> bool:
+    return _matches_domain_suffixes(domain, RELEVANT_DOMAIN_SUFFIXES)
+
+
+def is_instagram_domain(domain: str) -> bool:
+    return _matches_domain_suffixes(domain, INSTAGRAM_DOMAIN_SUFFIXES)
+
+
+def format_netscape_cookies(
+    cookies: Iterable[dict[str, Any]],
+    *,
+    domain_filter: Callable[[str], bool] = is_relevant_domain,
+) -> str:
     """Convert CDP Network.getAllCookies items into Netscape cookies.txt format."""
     lines = [
         "# Netscape HTTP Cookie File",
@@ -68,7 +90,7 @@ def format_netscape_cookies(cookies: Iterable[dict[str, Any]]) -> str:
 
     for cookie in cookies:
         domain = str(cookie.get("domain", "")).strip()
-        if not domain or not is_relevant_domain(domain):
+        if not domain or not domain_filter(domain):
             continue
 
         name = _sanitize_field(str(cookie.get("name", "")))
@@ -112,6 +134,16 @@ def has_authenticated_cookies(cookies: Iterable[dict[str, Any]]) -> bool:
     )
 
 
+def has_instagram_authenticated_cookies(cookies: Iterable[dict[str, Any]]) -> bool:
+    """Return True if an authenticated Instagram sessionid cookie is present."""
+    for cookie in cookies:
+        domain = str(cookie.get("domain", "")).lower()
+        if "instagram.com" in domain:
+            if str(cookie.get("name", "")) == "sessionid" and str(cookie.get("value", "")):
+                return True
+    return False
+
+
 def _sanitize_field(value: str) -> str:
     return value.replace("\r", "").replace("\n", "").replace("\t", "")
 
@@ -132,9 +164,11 @@ class ChromeSessionManager:
         cookies_file: Path,
         refresh_interval_minutes: int = 30,
         on_status_update: Callable[[SessionStatus], Awaitable[None]] | None = None,
+        instagram_cookies_file: Path | None = None,
     ) -> None:
         self.profile_dir = profile_dir
         self.cookies_file = cookies_file
+        self.instagram_cookies_file = instagram_cookies_file
         self.refresh_interval_seconds = max(60, refresh_interval_minutes * 60)
         self.on_status_update = on_status_update
 
@@ -209,8 +243,16 @@ class ChromeSessionManager:
                     await cdp.detach()
 
                 cookies: list[dict[str, Any]] = result.get("cookies", [])
-                netscape_text = format_netscape_cookies(cookies)
+                netscape_text = format_netscape_cookies(cookies, domain_filter=is_relevant_domain)
                 write_cookies_atomically(self.cookies_file, netscape_text)
+
+                ig_cookies = [
+                    c for c in cookies if is_instagram_domain(str(c.get("domain", "")))
+                ]
+                ig_authenticated = has_instagram_authenticated_cookies(cookies)
+                if self.instagram_cookies_file is not None:
+                    ig_text = format_netscape_cookies(cookies, domain_filter=is_instagram_domain)
+                    write_cookies_atomically(self.instagram_cookies_file, ig_text)
 
                 yt_cookies = [
                     c for c in cookies if "youtube.com" in str(c.get("domain", "")).lower()
@@ -228,12 +270,16 @@ class ChromeSessionManager:
                     last_refresh_at=datetime.now(timezone.utc),
                     last_error=None,
                     cookies_file_exists=self.cookies_file.exists(),
+                    instagram_authenticated=ig_authenticated,
+                    instagram_cookies=len(ig_cookies),
                 )
                 logger.info(
-                    "Refreshed Chrome cookies: relevant=%d youtube=%d authenticated=%s",
+                    "Refreshed Chrome cookies: relevant=%d youtube=%d authenticated=%s instagram=%d ig_auth=%s",
                     len(relevant_cookies),
                     len(yt_cookies),
                     authenticated,
+                    len(ig_cookies),
+                    ig_authenticated,
                 )
                 return self.status
             except Exception as exc:
@@ -244,20 +290,29 @@ class ChromeSessionManager:
                     await self._close_browser_locked()
                 raise
 
-    async def get_cookies_snapshot(self, destination: Path) -> Path | None:
-        """Copy the latest cookies.txt to a job-local path to avoid concurrent yt-dlp writes."""
-        if not self.cookies_file.exists():
+    async def _copy_cookies_snapshot(self, source: Path, destination: Path) -> Path | None:
+        if not source.exists():
             try:
                 await self.refresh_cookies(navigate=True)
             except Exception:
                 return None
 
-        if not self.cookies_file.exists():
+        if not source.exists():
             return None
 
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(self.cookies_file, destination)
+        shutil.copy2(source, destination)
         return destination
+
+    async def get_cookies_snapshot(self, destination: Path) -> Path | None:
+        """Copy the latest YouTube cookies.txt to a job-local path to avoid concurrent yt-dlp writes."""
+        return await self._copy_cookies_snapshot(self.cookies_file, destination)
+
+    async def get_instagram_cookies_snapshot(self, destination: Path) -> Path | None:
+        """Copy the latest Instagram cookies.txt to a job-local path if configured."""
+        if self.instagram_cookies_file is None:
+            return None
+        return await self._copy_cookies_snapshot(self.instagram_cookies_file, destination)
 
     async def _periodic_refresh_loop(self) -> None:
         while not self._stop_event.is_set():

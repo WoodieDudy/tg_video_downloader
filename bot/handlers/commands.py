@@ -35,6 +35,11 @@ def _format_status(
         if status.authenticated
         else "⚠️ Не авторизован (запусти сервис <code>chrome-auth</code> и войди через noVNC)"
     )
+    ig_auth_icon = (
+        f"✅ Авторизован ({status.instagram_cookies} cookies)"
+        if status.instagram_authenticated
+        else f"⚠️ Не авторизован ({status.instagram_cookies} cookies)"
+    )
     cookies_file_status = "✅ Есть" if status.cookies_file_exists else "❌ Отсутствует"
     if status.last_refresh_at:
         refreshed = status.last_refresh_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -47,6 +52,7 @@ def _format_status(
         "",
         f"🌐 <b>Headless Chrome:</b> {browser_icon}",
         f"🔐 <b>Сессия Google:</b> {auth_icon}",
+        f"📸 <b>Сессия Instagram:</b> {ig_auth_icon}",
         f"🍪 <b>Файл cookies.txt:</b> {cookies_file_status} ({status.youtube_cookies} YouTube / {status.total_cookies} всего)",
         f"🔄 <b>Последнее обновление:</b> {refreshed}",
         f"💾 <b>Свободно на диске:</b> {format_filesize(disk.free)} из {format_filesize(disk.total)}",

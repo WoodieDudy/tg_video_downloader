@@ -162,6 +162,7 @@ async def run() -> None:
         cookies_file=settings.cookies_file,
         refresh_interval_minutes=settings.cookie_refresh_interval_minutes,
         on_status_update=alert_monitor.evaluate,
+        instagram_cookies_file=settings.instagram_cookies_file,
     )
     downloader = YouTubeDownloader(
         downloads_dir=settings.downloads_dir,
@@ -179,7 +180,10 @@ async def run() -> None:
     )
     ig_downloader = InstagramDownloader(
         downloads_dir=settings.downloads_dir,
+        cookie_manager=cookie_manager,
         max_file_size_bytes=settings.max_file_size_bytes,
+        socket_timeout_seconds=settings.ytdlp_socket_timeout_seconds,
+        download_timeout_seconds=settings.download_timeout_seconds,
         video_crf=settings.video_crf,
         video_preset=settings.video_preset,
     )

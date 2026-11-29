@@ -7,6 +7,7 @@ import re
 import shutil
 import uuid
 from pathlib import Path
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
@@ -17,6 +18,7 @@ from bot.services.downloader import (
     FileTooLargeError,
     StageCallback,
     VideoInfo,
+    communicate_with_timeout,
     compress_video_for_telegram,
     probe_media,
 )
@@ -87,12 +89,18 @@ class InstagramDownloader:
         self,
         downloads_dir: Path,
         *,
+        cookie_manager: Any | None = None,
         max_file_size_bytes: int = 2000 * 1024 * 1024,
+        socket_timeout_seconds: int = 20,
+        download_timeout_seconds: int = 300,
         video_crf: int = 24,
         video_preset: str = "medium",
     ) -> None:
         self.downloads_dir = downloads_dir
+        self.cookie_manager = cookie_manager
         self.max_file_size_bytes = max_file_size_bytes
+        self.socket_timeout_seconds = socket_timeout_seconds
+        self.download_timeout_seconds = download_timeout_seconds
         self.video_crf = video_crf
         self.video_preset = video_preset
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
@@ -165,7 +173,7 @@ class InstagramDownloader:
             if downloaded_meta is not None:
                 title, uploader = downloaded_meta
             else:
-                await self._fallback_ytdlp(webpage_url, raw_path)
+                await self._fallback_ytdlp(webpage_url, raw_path, job_dir=job_dir)
 
             media_file = raw_path
             if time_range is not None:
@@ -323,29 +331,78 @@ class InstagramDownloader:
         return False
 
     @staticmethod
-    async def _fallback_ytdlp(webpage_url: str, dest_path: Path) -> None:
+    def _has_cookie_entries(path: Path) -> bool:
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#"):
+                    return True
+        except OSError:
+            pass
+        return False
+
+    async def _fallback_ytdlp(
+        self,
+        webpage_url: str,
+        dest_path: Path,
+        *,
+        job_dir: Path | None = None,
+    ) -> None:
         cmd = [
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
             "--no-colors",
-            "-f",
-            "bv*+ba/b",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            str(dest_path),
-            webpage_url,
         ]
+        if self.socket_timeout_seconds > 0:
+            cmd.extend(["--socket-timeout", str(self.socket_timeout_seconds)])
+
+        used_cookies = False
+        if self.cookie_manager is not None:
+            snapshot_target = (job_dir or dest_path.parent) / "ig_cookies.txt"
+            snapshot = await self.cookie_manager.get_instagram_cookies_snapshot(snapshot_target)
+            if snapshot is not None and self._has_cookie_entries(snapshot):
+                cmd.extend(["--cookies", str(snapshot)])
+                used_cookies = True
+
+        cmd.extend(
+            [
+                "-f",
+                "bv*+ba/b",
+                "--merge-output-format",
+                "mp4",
+                "-o",
+                str(dest_path),
+                webpage_url,
+            ]
+        )
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr_b = await proc.communicate()
+        try:
+            _, stderr_b = await communicate_with_timeout(proc, self.download_timeout_seconds)
+        except TimeoutError as exc:
+            raise DownloadError(
+                f"Превышено время скачивания Instagram ({self.download_timeout_seconds} сек.)."
+            ) from exc
+
         if proc.returncode != 0 or not dest_path.exists():
             stderr_txt = stderr_b.decode("utf-8", errors="replace").strip()
+            logger.warning(
+                "Instagram yt-dlp fallback failed (rc=%s, used_cookies=%s): %s",
+                proc.returncode,
+                used_cookies,
+                stderr_txt,
+            )
             last_line = stderr_txt.splitlines()[-1] if stderr_txt else "Неизвестная ошибка"
+            if used_cookies:
+                raise DownloadError(
+                    "Не удалось скачать видео из Instagram (ни прокси, ни yt-dlp с cookies не сработали; "
+                    "возможно, сессия Instagram требует повторного входа через chrome-auth).\n"
+                    f"{last_line}"
+                )
             raise DownloadError(
                 "Не удалось скачать Instagram Reels без аккаунта (сервисы kkinstagram/eeinstagram не отдали видео, "
                 f"а Instagram отклонил анонимный запрос).\n{last_line}"
@@ -382,7 +439,7 @@ class InstagramDownloader:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr_b = await proc.communicate()
+        _, stderr_b = await communicate_with_timeout(proc, 180.0)
         if proc.returncode != 0 or not output_path.exists():
             raise DownloadError(
                 f"Ошибка обрезки Instagram-видео: {stderr_b.decode('utf-8', errors='replace').strip()}"
@@ -410,7 +467,7 @@ class InstagramDownloader:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr_b = await proc.communicate()
+        _, stderr_b = await communicate_with_timeout(proc, 180.0)
         if proc.returncode != 0 or not output_path.exists():
             raise DownloadError(
                 f"Ошибка извлечения MP3: {stderr_b.decode('utf-8', errors='replace').strip()}"

@@ -58,6 +58,7 @@ class Settings(BaseSettings):
 
     chrome_profile_dir: Path = Path("/data/chrome-profile")
     cookies_file: Path = Path("/data/cookies/youtube.txt")
+    instagram_cookies_file: Path = Path("/data/cookies/instagram.txt")
     downloads_dir: Path = Path("/data/downloads")
     users_file: Path = Path("/data/state/users.json")
     cache_file: Path = Path("/data/state/media_cache.json")
